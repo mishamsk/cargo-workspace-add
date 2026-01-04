@@ -39,17 +39,46 @@ fn run() -> Result<(), String> {
         eprintln!("warning: --dev ignored (workspace has no dev-deps)");
     }
 
+    // Extract crate names (strip @version if present)
+    let crate_names: Vec<&str> = args.crates.iter().map(|s| crate_name(s)).collect();
+
     // Find workspace root
     let workspace_root = find_workspace_root()?;
     let workspace_toml_path = workspace_root.join("Cargo.toml");
     let workspace_content = std::fs::read_to_string(&workspace_toml_path)
         .map_err(|e| format!("failed to read workspace Cargo.toml: {e}"))?;
 
-    // Parse workspace to find first member
+    // Parse workspace
     let workspace_doc: Table = toml::from_str(&workspace_content)
         .map_err(|e| format!("failed to parse workspace Cargo.toml: {e}"))?;
 
-    let member_path = find_first_member(&workspace_root, &workspace_doc)?;
+    // Check for duplicates in workspace.dependencies
+    let existing_ws_deps = workspace_doc
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|d| d.as_table());
+
+    let mut crates_to_add: Vec<&String> = Vec::new();
+    for (crate_spec, crate_name) in args.crates.iter().zip(crate_names.iter()) {
+        if let Some(ws_deps) = existing_ws_deps {
+            if ws_deps.contains_key(*crate_name) {
+                eprintln!("skipping {crate_name}: already in workspace.dependencies");
+                continue;
+            }
+        }
+        crates_to_add.push(crate_spec);
+    }
+
+    if crates_to_add.is_empty() {
+        println!("No new dependencies to add");
+        return Ok(());
+    }
+
+    // Get crate names for the filtered list
+    let crate_names_to_add: Vec<&str> = crates_to_add.iter().map(|s| crate_name(s)).collect();
+
+    // Find a member that doesn't have any of the crates as direct deps
+    let member_path = find_suitable_member(&workspace_root, &workspace_doc, &crate_names_to_add)?;
     let member_toml_path = member_path.join("Cargo.toml");
 
     // Save original member Cargo.toml
@@ -62,8 +91,8 @@ fn run() -> Result<(), String> {
     cmd.arg("--manifest-path");
     cmd.arg(&member_toml_path);
 
-    for crate_name in &args.crates {
-        cmd.arg(crate_name);
+    for crate_spec in &crates_to_add {
+        cmd.arg(crate_spec);
     }
 
     if let Some(ref features) = args.features {
@@ -133,7 +162,15 @@ fn find_workspace_root() -> Result<PathBuf, String> {
     }
 }
 
-fn find_first_member(workspace_root: &Path, doc: &Table) -> Result<PathBuf, String> {
+fn crate_name(spec: &str) -> &str {
+    spec.split('@').next().unwrap_or(spec)
+}
+
+fn find_suitable_member(
+    workspace_root: &Path,
+    doc: &Table,
+    crate_names: &[&str],
+) -> Result<PathBuf, String> {
     let members = doc
         .get("workspace")
         .and_then(|w| w.get("members"))
@@ -149,22 +186,48 @@ fn find_first_member(workspace_root: &Path, doc: &Table) -> Result<PathBuf, Stri
         let pattern_str = full_pattern.to_string_lossy();
 
         // Handle glob patterns
-        if pattern_str.contains('*') {
-            for entry in glob::glob(&pattern_str)
+        let paths: Vec<PathBuf> = if pattern_str.contains('*') {
+            glob::glob(&pattern_str)
                 .map_err(|e| format!("invalid glob pattern: {e}"))?
-            {
-                if let Ok(path) = entry {
-                    if path.join("Cargo.toml").exists() {
-                        return Ok(path);
-                    }
-                }
-            }
+                .filter_map(|e| e.ok())
+                .filter(|p| p.join("Cargo.toml").exists())
+                .collect()
         } else if full_pattern.join("Cargo.toml").exists() {
-            return Ok(full_pattern);
+            vec![full_pattern]
+        } else {
+            vec![]
+        };
+
+        for path in paths {
+            if !member_has_any_dep(&path, crate_names)? {
+                return Ok(path);
+            }
         }
     }
 
-    Err("no member packages found".to_string())
+    Err("no suitable member found (all members have one of the crates as direct dependency)".to_string())
+}
+
+fn member_has_any_dep(member_path: &Path, crate_names: &[&str]) -> Result<bool, String> {
+    let cargo_toml = member_path.join("Cargo.toml");
+    let content = std::fs::read_to_string(&cargo_toml)
+        .map_err(|e| format!("failed to read {}: {e}", cargo_toml.display()))?;
+    let doc: Table = toml::from_str(&content)
+        .map_err(|e| format!("failed to parse {}: {e}", cargo_toml.display()))?;
+
+    let deps = doc
+        .get("dependencies")
+        .and_then(|d| d.as_table());
+
+    if let Some(deps) = deps {
+        for name in crate_names {
+            if deps.contains_key(*name) {
+                return Ok(true);
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 fn diff_dependencies(
