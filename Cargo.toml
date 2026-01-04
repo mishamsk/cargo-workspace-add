@@ -2,6 +2,11 @@
 name = "cargo-workspace-add"
 version = "0.1.0"
 edition = "2024"
+authors = ["Mike Perlov"]
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/mishamsk/cargo-workspace-add"
+description = "A crude workaround for cargo add --workspace"
 
 [[bin]]
 name = "cargo-wadd"
